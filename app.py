@@ -2,10 +2,10 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import os
 import subprocess
 
-# १. पेज सेटिङ र सफा टूल-शैली डिजाइन (CSS)
 st.set_page_config(
     page_title="वित्त साथी — NEPSE Backtester",
     page_icon="📈",
@@ -28,7 +28,6 @@ st.markdown("""
 REPO_DIR = "nepse-historical-market-data-csv"
 REPO_URL = "https://github.com/menaceXnadin/nepse-historical-market-data-csv.git"
 
-# २. GitHub डेटा अटो-अपडेट (प्रत्येक ४ घण्टामा स्वतः अपडेट)
 @st.cache_data(ttl=14400, show_spinner=False)
 def sync_github_data():
     if not os.path.exists(REPO_DIR):
@@ -37,7 +36,6 @@ def sync_github_data():
         subprocess.run(["git", "-C", REPO_DIR, "pull"], check=False)
     return True
 
-# ३. स्मार्ट OHLCV + Date लोडर (मिति बग फिक्स सहित)
 def load_symbol_df(symbol):
     symbol = symbol.strip().upper()
     target_path = None
@@ -59,14 +57,15 @@ def load_symbol_df(symbol):
         df.columns = [str(c).strip() for c in df.columns]
         col_map = {}
 
-        # मिति र मूल्यका सम्भावित सबै नामहरू चिन्ने
         for c in df.columns:
             cl = c.lower()
             if "close" in cl or "ltp" in cl: col_map["close"] = c
             elif "open" in cl: col_map["open"] = c
             elif "high" in cl: col_map["high"] = c
             elif "low" in cl: col_map["low"] = c
-            elif "vol" in cl or "qty" in cl: col_map["vol"] = c
+            elif any(k in cl for k in ["vol", "qty", "turnover", "share"]):
+                if "vol" not in col_map:
+                    col_map["vol"] = c
             elif any(k in cl for k in ["date", "time", "published", "timestamp"]):
                 col_map["date"] = c
 
@@ -74,7 +73,6 @@ def load_symbol_df(symbol):
             return None, "CSV मा Close कोलम भेटिएन।"
 
         clean = pd.DataFrame()
-        # यदि मितिको कोलम नाम फरक भए पनि पहिलो कोलमलाई मितिको रूपमा जाँच्ने
         date_col = col_map.get("date", df.columns[0])
         parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
         if parsed_dates.notna().sum() > len(df) * 0.5:
@@ -86,14 +84,13 @@ def load_symbol_df(symbol):
         clean["Open"] = pd.to_numeric(df[col_map["open"]].astype(str).str.replace(",", ""), errors="coerce") if "open" in col_map else clean["Close"]
         clean["High"] = pd.to_numeric(df[col_map["high"]].astype(str).str.replace(",", ""), errors="coerce") if "high" in col_map else clean["Close"]
         clean["Low"] = pd.to_numeric(df[col_map["low"]].astype(str).str.replace(",", ""), errors="coerce") if "low" in col_map else clean["Close"]
-        clean["Volume"] = pd.to_numeric(df[col_map["vol"]].astype(str).str.replace(",", ""), errors="coerce") if "vol" in col_map else 0
+        clean["Volume"] = pd.to_numeric(df[col_map["vol"]].astype(str).str.replace(",", ""), errors="coerce").fillna(0) if "vol" in col_map else 0
 
         clean = clean.dropna(subset=["Close", "Date"]).sort_values("Date", ascending=True).reset_index(drop=True)
         return clean, None
     except Exception as e:
         return None, f"डेटा लोड त्रुटि: {e}"
 
-# ४. Supertrend गणना
 def calc_supertrend(df, period=10, multiplier=2.0):
     high, low, close = df["High"], df["Low"], df["Close"]
     tr = pd.concat([
@@ -129,12 +126,16 @@ def calc_supertrend(df, period=10, multiplier=2.0):
 
     return pd.Series(st_line, index=df.index), pd.Series(in_uptrend, index=df.index)
 
-# ५. ब्याकटेस्टिङ इन्जिन
 def run_custom_backtest(df, strategy, params, initial_capital=100000.0):
     df = df.copy()
     close = df["Close"]
     stop_loss = params.get("sl", 0.0)
     target = params.get("tp", 0.0)
+    use_vol_filter = params.get("use_vol_filter", False)
+    vol_mult = float(params.get("vol_mult", 1.5))
+
+    df["Vol_Avg20"] = df["Volume"].rolling(20).mean()
+    df["Vol_Ratio"] = np.where(df["Vol_Avg20"] > 0, df["Volume"] / df["Vol_Avg20"], 1.0)
 
     df["EMA_Fast"] = close.ewm(span=int(params.get("ema_fast", 20)), adjust=False).mean()
     df["EMA_Slow"] = close.ewm(span=int(params.get("ema_slow", 50)), adjust=False).mean()
@@ -167,10 +168,12 @@ def run_custom_backtest(df, strategy, params, initial_capital=100000.0):
     in_pos = False
     buy_price = 0.0
     buy_date = None
+    buy_vol_ratio = 1.0
     equity = initial_capital
     equity_curve = []
     trades = []
     buy_points, sell_points = [], []
+    filtered_signals = 0
 
     for i in range(start_idx, len(df)):
         row, prev = df.iloc[i], df.iloc[i - 1]
@@ -194,8 +197,17 @@ def run_custom_backtest(df, strategy, params, initial_capital=100000.0):
             sell_sig = prev["HA_Green"] and (not row["HA_Green"])
 
         if not in_pos and buy_sig:
-            in_pos, buy_price, buy_date = True, price, date
-            buy_points.append((date, price))
+            vol_ok = True
+            if use_vol_filter and row["Vol_Avg20"] > 0:
+                vol_ok = row["Volume"] >= (row["Vol_Avg20"] * vol_mult)
+            if vol_ok:
+                in_pos = True
+                buy_price = price
+                buy_date = date
+                buy_vol_ratio = float(row["Vol_Ratio"])
+                buy_points.append((date, price))
+            else:
+                filtered_signals += 1
         elif in_pos:
             chg_pct = ((price - buy_price) / buy_price) * 100
             if stop_loss > 0 and chg_pct <= -stop_loss:
@@ -210,6 +222,7 @@ def run_custom_backtest(df, strategy, params, initial_capital=100000.0):
                 trades.append({
                     "किनेको मिति": buy_date.strftime("%Y-%m-%d") if hasattr(buy_date, "strftime") else str(buy_date),
                     "किनेको मूल्य": round(buy_price, 2),
+                    "Vol Ratio": f"{buy_vol_ratio:.2f}x",
                     "बेचेको मिति": date.strftime("%Y-%m-%d") if hasattr(date, "strftime") else str(date),
                     "बेचेको मूल्य": round(price, 2),
                     "कारण": exit_reason,
@@ -226,6 +239,7 @@ def run_custom_backtest(df, strategy, params, initial_capital=100000.0):
 
     return {
         "total_trades": len(trades_df),
+        "filtered_signals": filtered_signals,
         "win_rate": win_rate,
         "total_return": total_return,
         "max_dd": max_dd,
@@ -236,9 +250,8 @@ def run_custom_backtest(df, strategy, params, initial_capital=100000.0):
         "sell_points": sell_points
     }
 
-# ६. मुख्य सफा सिंगल-पेज इन्टरफेस
 st.markdown('<div class="main-title">📈 वित्त साथी — NEPSE स्विङ ब्याकटेस्टिङ टूल</div>', unsafe_allow_html=True)
-st.markdown('<div class="sub-title">वास्तविक ऐतिहासिक डेटामा आफ्नो रणनीति परीक्षण गर्नुहोस् — Buy (▲) र Sell (▼) सिग्नल चार्ट सहित</div>', unsafe_allow_html=True)
+st.markdown('<div class="sub-title">20-Day Avg Volume फिल्टर र Volume बार चार्ट सहित ऐतिहासिक रणनीति परीक्षण</div>', unsafe_allow_html=True)
 
 with st.spinner("डेटा सिंक हुँदैछ..."):
     sync_github_data()
@@ -263,45 +276,70 @@ elif strategy == "Supertrend":
 params["sl"] = p3.number_input("Stop-Loss (%) [०=बन्द]", 0.0, 50.0, 0.0, step=1.0)
 params["tp"] = p4.number_input("Target (%) [०=बन्द]", 0.0, 200.0, 0.0, step=2.0)
 
+v1, v2 = st.columns([1.4, 2.6])
+params["use_vol_filter"] = v1.checkbox("20-Day Avg Volume फिल्टर चालू गर्ने", value=False)
+params["vol_mult"] = v2.slider(
+    "कम्तिमा कति गुणा भोलुम चाहिने? (Avg Volume Multiplier)",
+    min_value=1.0, max_value=3.0, value=1.5, step=0.1,
+    disabled=not params["use_vol_filter"]
+)
+
 if st.button("ब्याकटेस्ट चलाउनुहोस् ⚡", type="primary", use_container_width=True):
     df_hist, err = load_symbol_df(symbol)
     if err or df_hist is None or len(df_hist) < 60:
         st.error(err or f"{symbol} को ब्याकटेस्ट गर्न पर्याप्त डेटा छैन।")
     else:
         res = run_custom_backtest(df_hist, strategy, params, float(capital))
-        k1, k2, k3, k4 = st.columns(4)
+        k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("कुल ट्रेड", f"{res['total_trades']}")
         k2.metric("Win Rate", f"{res['win_rate']:.1f}%")
-        k3.metric("कुल प्रतिफल (Return)", f"{res['total_return']:.2f}%")
-        k4.metric("अधिकतम घाटा (Drawdown)", f"{res['max_dd']:.2f}%")
+        k3.metric("कुल प्रतिफल", f"{res['total_return']:.2f}%")
+        k4.metric("अधिकतम घाटा", f"{res['max_dd']:.2f}%")
+        k5.metric("फिल्टर गरिएका Buy", f"{res['filtered_signals']}")
 
-        # इन्टरएक्टिभ Plotly चार्ट (Buy ▲ र Sell ▼ चिन्ह सहित)
-        fig = go.Figure()
         df_plot = res["df"]
-        fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["Close"], mode="lines", name="Close Price", line=dict(color="#0F4C81", width=2)))
+        fig = make_subplots(
+            rows=2, cols=1, shared_xaxes=True,
+            vertical_spacing=0.06, row_heights=[0.72, 0.28],
+            subplot_titles=(f"{symbol} — {strategy} (Buy/Sell सिग्नल)", "दैनिक Volume र 20-Day Avg")
+        )
+
+        fig.add_trace(
+            go.Scatter(x=df_plot["Date"], y=df_plot["Close"], mode="lines", name="Close Price", line=dict(color="#0F4C81", width=2)),
+            row=1, col=1
+        )
 
         if strategy == "EMA Crossover":
-            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["EMA_Fast"], mode="lines", name=f"EMA {params['ema_fast']}", line=dict(color="#f59e0b", width=1.2)))
-            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["EMA_Slow"], mode="lines", name=f"EMA {params['ema_slow']}", line=dict(color="#ef4444", width=1.2)))
+            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["EMA_Fast"], mode="lines", name=f"EMA {params['ema_fast']}", line=dict(color="#f59e0b", width=1.2)), row=1, col=1)
+            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["EMA_Slow"], mode="lines", name=f"EMA {params['ema_slow']}", line=dict(color="#ef4444", width=1.2)), row=1, col=1)
         elif strategy == "Supertrend":
-            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["Supertrend"], mode="lines", name="Supertrend", line=dict(color="#8b5cf6", width=1.5, dash="dot")))
+            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["Supertrend"], mode="lines", name="Supertrend", line=dict(color="#8b5cf6", width=1.5, dash="dot")), row=1, col=1)
 
         if res["buy_points"]:
             bx, by = zip(*res["buy_points"])
-            fig.add_trace(go.Scatter(x=bx, y=by, mode="markers", name="Buy (▲)", marker=dict(symbol="triangle-up", size=12, color="#16a34a")))
+            fig.add_trace(go.Scatter(x=bx, y=by, mode="markers", name="Buy (▲)", marker=dict(symbol="triangle-up", size=12, color="#16a34a")), row=1, col=1)
         if res["sell_points"]:
             sx, sy = zip(*res["sell_points"])
-            fig.add_trace(go.Scatter(x=sx, y=sy, mode="markers", name="Sell (▼)", marker=dict(symbol="triangle-down", size=12, color="#dc2626")))
+            fig.add_trace(go.Scatter(x=sx, y=sy, mode="markers", name="Sell (▼)", marker=dict(symbol="triangle-down", size=12, color="#dc2626")), row=1, col=1)
+
+        vol_colors = np.where(df_plot["Close"] >= df_plot["Open"], "#16a34a", "#dc2626")
+        fig.add_trace(
+            go.Bar(x=df_plot["Date"], y=df_plot["Volume"], name="Volume", marker_color=vol_colors, opacity=0.65),
+            row=2, col=1
+        )
+        fig.add_trace(
+            go.Scatter(x=df_plot["Date"], y=df_plot["Vol_Avg20"], mode="lines", name="Vol Avg 20", line=dict(color="#0f172a", width=1.4, dash="dash")),
+            row=2, col=1
+        )
 
         fig.update_layout(
-            title=f"{symbol} — {strategy} (Buy/Sell सिग्नल)",
-            xaxis_title="मिति",
-            yaxis_title="मूल्य (रु.)",
             hovermode="x unified",
             template="plotly_white",
-            height=480,
+            height=620,
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
         )
+        fig.update_yaxes(title_text="मूल्य (रु.)", row=1, col=1)
+        fig.update_yaxes(title_text="Volume", row=2, col=1)
         st.plotly_chart(fig, use_container_width=True)
 
         st.subheader("📋 ट्रेड इतिहास (Trade History)")
