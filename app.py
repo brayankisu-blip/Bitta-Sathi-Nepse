@@ -206,7 +206,9 @@ def calc_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 2.0)
     return pd.Series(st_line, index=df.index), pd.Series(in_uptrend, index=df.index)
 
 
-def run_custom_backtest(df: pd.DataFrame, strategy: str, params: dict, initial_capital: float = 100000.0):
+def run_custom_backtest(
+    df: pd.DataFrame, strategy: str, params: dict, initial_capital: float = 100000.0
+):
     df = df.copy()
     close = df["Close"]
     stop_loss = float(params.get("sl", 0.0))
@@ -261,7 +263,7 @@ def run_custom_backtest(df: pd.DataFrame, strategy: str, params: dict, initial_c
         price, date = row["Close"], row["Date"]
         buy_sig, sell_sig, exit_reason = False, False, "Strategy Signal"
 
-       if strategy == "EMA Crossover":
+        if strategy == "EMA Crossover":
             buy_sig = (prev["EMA_Fast"] <= prev["EMA_Slow"]) and (row["EMA_Fast"] > row["EMA_Slow"])
             sell_sig = (prev["EMA_Fast"] >= prev["EMA_Slow"]) and (row["EMA_Fast"] < row["EMA_Slow"])
         elif strategy == "RSI Custom":
@@ -276,3 +278,123 @@ def run_custom_backtest(df: pd.DataFrame, strategy: str, params: dict, initial_c
         elif strategy == "Heikin Ashi Trend":
             buy_sig = (not prev["HA_Green"]) and row["HA_Green"]
             sell_sig = prev["HA_Green"] and (not row["HA_Green"])
+
+        if not in_pos and buy_sig:
+            vol_ok = True
+            if use_vol_filter and row["Vol_Avg20"] > 0:
+                vol_ok = row["Volume"] >= (row["Vol_Avg20"] * vol_mult)
+            if vol_ok:
+                in_pos = True
+                buy_price = price
+                buy_date = date
+                buy_vol_ratio = float(row["Vol_Ratio"])
+            else:
+                filtered_signals += 1
+        elif in_pos:
+            chg_pct = ((price - buy_price) / buy_price) * 100
+            if stop_loss > 0 and chg_pct <= -stop_loss:
+                sell_sig, exit_reason = True, f"Stop-Loss (-{stop_loss}%)"
+            elif target > 0 and chg_pct >= target:
+                sell_sig, exit_reason = True, f"Target (+{target}%)"
+
+            if sell_sig:
+                in_pos = False
+                equity = equity * (1 + chg_pct / 100)
+                trades.append(
+                    {
+                        "किनेको मिति": buy_date.strftime("%Y-%m-%d")
+                        if hasattr(buy_date, "strftime")
+                        else str(buy_date),
+                        "किनेको मूल्य": round(buy_price, 2),
+                        "Vol Ratio": f"{buy_vol_ratio:.2f}x",
+                        "बेचेको मिति": date.strftime("%Y-%m-%d")
+                        if hasattr(date, "strftime")
+                        else str(date),
+                        "बेचेको मूल्य": round(price, 2),
+                        "कारण": exit_reason,
+                        "नाफा/घाटा (%)": round(chg_pct, 2),
+                    }
+                )
+
+        equity_curve.append(equity * (price / buy_price) if in_pos else equity)
+
+    eq_series = pd.Series(equity_curve) if equity_curve else pd.Series([initial_capital])
+    max_dd = ((eq_series - eq_series.cummax()) / eq_series.cummax() * 100).min()
+    total_return = ((eq_series.iloc[-1] - initial_capital) / initial_capital) * 100
+    trades_df = pd.DataFrame(trades)
+    win_rate = (trades_df["नाफा/घाटा (%)"] > 0).mean() * 100 if not trades_df.empty else 0.0
+
+    return {
+        "total_trades": len(trades_df),
+        "filtered_signals": filtered_signals,
+        "win_rate": win_rate,
+        "total_return": total_return,
+        "max_dd": max_dd,
+        "final_capital": eq_series.iloc[-1],
+        "trades_df": trades_df,
+    }
+
+
+st.markdown(
+    '<div class="main-title">📈 वित्त साथी — NEPSE स्विङ ब्याकटेस्टिङ टूल</div>',
+    unsafe_allow_html=True,
+)
+st.markdown(
+    '<div class="sub-title">चार्टबिना सफा KPI कार्ड, 20-Day Avg Volume फिल्टर र ट्रेड तालिका</div>',
+    unsafe_allow_html=True,
+)
+
+c1, c2, c3 = st.columns([1.2, 1.8, 1])
+symbol = c1.text_input("कम्पनीको सिम्बोल", value="NLIC").strip().upper()
+strategy = c2.selectbox(
+    "रणनीति छान्नुहोस्",
+    ["Supertrend", "EMA Crossover", "RSI Custom", "MACD Crossover", "Heikin Ashi Trend"],
+)
+capital = c3.number_input("सुरुको लगानी (रु.)", value=100000, step=10000)
+
+params = {}
+p1, p2, p3, p4 = st.columns(4)
+if strategy == "EMA Crossover":
+    params["ema_fast"] = p1.number_input("EMA Fast", 2, 100, 20)
+    params["ema_slow"] = p2.number_input("EMA Slow", 5, 250, 50)
+elif strategy == "RSI Custom":
+    params["rsi_buy"] = p1.number_input("Buy RSI (तल)", 5, 60, 30)
+    params["rsi_sell"] = p2.number_input("Sell RSI (माथि)", 40, 95, 70)
+elif strategy == "Supertrend":
+    params["st_period"] = p1.number_input("ATR Period", 3, 50, 10)
+    params["st_mult"] = p2.number_input("Multiplier", 0.5, 6.0, 2.0, step=0.5)
+
+params["sl"] = p3.number_input("Stop-Loss (%) [०=बन्द]", 0.0, 50.0, 0.0, step=1.0)
+params["tp"] = p4.number_input("Target (%) [०=बन्द]", 0.0, 200.0, 0.0, step=2.0)
+
+v1, v2 = st.columns([1.4, 2.6])
+params["use_vol_filter"] = v1.checkbox("20-Day Avg Volume फिल्टर चालू गर्ने", value=False)
+params["vol_mult"] = v2.slider(
+    "कम्तिमा कति गुणा भोलुम चाहिने? (Avg Volume Multiplier)",
+    min_value=1.0,
+    max_value=3.0,
+    value=1.5,
+    step=0.1,
+    disabled=not params["use_vol_filter"],
+)
+
+if st.button("ब्याकटेस्ट चलाउनुहोस् ⚡", type="primary", use_container_width=True):
+    df_hist, err = load_symbol_df(symbol)
+    if err or df_hist is None or len(df_hist) < 60:
+        st.error(err or f"{symbol} को ब्याकटेस्ट गर्न पर्याप्त डेटा छैन।")
+    else:
+        res = run_custom_backtest(df_hist, strategy, params, float(capital))
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("कुल ट्रेड", f"{res['total_trades']}")
+        k2.metric("Win Rate", f"{res['win_rate']:.1f}%")
+        k3.metric("कुल प्रतिफल", f"{res['total_return']:.2f}%")
+        k4.metric("अधिकतम घाटा", f"{res['max_dd']:.2f}%")
+        k5.metric("फिल्टर गरिएका Buy", f"{res['filtered_signals']}")
+
+        st.subheader("📋 ट्रेड इतिहास (Trade History)")
+        if not res["trades_df"].empty:
+            st.dataframe(res["trades_df"], use_container_width=True)
+        else:
+            st.info("यो सेटिङअनुसार कुनै पनि पूरा ट्रेड सिग्नल भेटिएन।")
+
+st.caption("*नोट: यो टूल ऐतिहासिक डेटामा आधारित शैक्षिक तथा विश्लेषणात्मक परीक्षणका लागि मात्र हो।*")
