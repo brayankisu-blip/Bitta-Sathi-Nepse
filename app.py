@@ -1,10 +1,16 @@
 import os
+import re
 import subprocess
 from io import StringIO
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+try:
+    from bs4 import BeautifulSoup
+except Exception:
+    BeautifulSoup = None
 
 st.set_page_config(
     page_title="वित्त साथी — NEPSE Backtester",
@@ -36,6 +42,13 @@ NEW_RAW_BASES = [
     "https://raw.githubusercontent.com/binayabaral/nepal-market-data/main/{sym}.csv",
     "https://raw.githubusercontent.com/binayabaral/nepal-market-data/master/data/{sym}.csv",
 ]
+
+FUNDAMENTALS_FALLBACK = {
+    "NLIC": {"Sector": "Life Insurance", "Lock-in": "जाँच्नुहोस्", "Note": "रिपोर्ट अनुसार अपडेट गर्नुहोस्"},
+    "EBL": {"Sector": "Commercial Bank", "Lock-in": "मुक्त", "Note": "Stock SIP / Bonus ट्र्याक"},
+    "BPCL": {"Sector": "Hydro Power", "Lock-in": "जाँच्नुहोस्", "Note": "स्विङ संरचना हेर्नुहोस्"},
+    "AHPC": {"Sector": "Hydro Power", "Lock-in": "जाँच्नुहोस्", "Note": "भोलुम ब्रेकआउट जाँच्नुहोस्"},
+}
 
 
 @st.cache_data(ttl=14400, show_spinner=False)
@@ -137,6 +150,7 @@ def normalize_market_df(df: pd.DataFrame):
         return None, f"डेटा लोड त्रुटि: {e}"
 
 
+@st.cache_data(ttl=14400, show_spinner=False)
 def load_symbol_df(symbol: str):
     sym = symbol.strip().upper()
     remote_df, _ = fetch_remote_symbol_csv(sym)
@@ -174,6 +188,96 @@ def load_symbol_df(symbol: str):
         return normalize_market_df(local_df)
     except Exception as e:
         return None, f"डेटा लोड त्रुटि ({target_path}): {e}"
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_sharesansar_fundamentals(symbol: str):
+    if BeautifulSoup is None:
+        return None
+    sym = symbol.strip().upper()
+    url = f"https://www.sharesansar.com/company/{sym.lower()}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200 or len(resp.text) < 500:
+            return None
+        soup = BeautifulSoup(resp.text, "html.parser")
+        text_map = {}
+
+        for row in soup.find_all("tr"):
+            cells = [c.get_text(" ", strip=True) for c in row.find_all(["th", "td"])]
+            if len(cells) >= 2:
+                text_map[cells[0].lower()] = cells[1]
+
+        def pick(*keys):
+            for k in keys:
+                for tk, tv in text_map.items():
+                    if k in tk and tv:
+                        return tv
+            return None
+
+        sector_el = soup.find(string=re.compile("Sector", re.I))
+        sector = "N/A"
+        if sector_el and sector_el.parent:
+            nxt = sector_el.parent.find_next(["span", "a", "div"])
+            if nxt:
+                sector = nxt.get_text(strip=True) or "N/A"
+
+        eps = pick("eps", "earnings per share")
+        pe = pick("p/e", "pe ratio")
+        bv = pick("book value", "networth")
+        lockin = pick("lock-in", "promoter")
+
+        if not any([eps, pe, bv]):
+            return None
+
+        return {
+            "Symbol": sym,
+            "Sector": sector,
+            "EPS": eps or "N/A",
+            "PE": pe or "N/A",
+            "Reserves_BV": bv or "N/A",
+            "Lock-in": lockin or "N/A",
+            "Note": "ShareSansar बाट लाइभ तानिएको",
+            "Source": "ShareSansar Live",
+        }
+    except Exception:
+        return None
+
+
+def load_fundamentals(symbol: str, csv_path: str = "fundamentals.csv") -> dict:
+    sym = symbol.strip().upper()
+    live = fetch_sharesansar_fundamentals(sym)
+    if live:
+        return live
+
+    if os.path.exists(csv_path):
+        try:
+            fdf = pd.read_csv(csv_path)
+            fdf["Symbol"] = fdf["Symbol"].astype(str).str.strip().str.upper()
+            row = fdf[fdf["Symbol"] == sym]
+            if not row.empty:
+                d = row.iloc[0].to_dict()
+                d["Source"] = "Local fundamentals.csv"
+                d.setdefault("Note", "रिपोको fundamentals.csv बाट लोड")
+                return d
+        except Exception:
+            pass
+
+    base = FUNDAMENTALS_FALLBACK.get(sym, {})
+    return {
+        "Symbol": sym,
+        "Sector": base.get("Sector", "N/A"),
+        "EPS": "N/A",
+        "PE": "N/A",
+        "Reserves_BV": "N/A",
+        "Lock-in": base.get("Lock-in", "N/A"),
+        "Note": base.get("Note", "fundamentals.csv मा थप्न सकिन्छ"),
+        "Source": "Fallback (ShareSansar ब्लक/अनुपलब्ध)",
+    }
 
 
 def calc_supertrend(df: pd.DataFrame, period: int = 10, multiplier: float = 2.0):
@@ -340,42 +444,115 @@ def run_custom_backtest(
     }
 
 
+def render_overview(df: pd.DataFrame, symbol: str, fundamentals: dict):
+    d = df.copy()
+    d["EMA20"] = d["Close"].ewm(span=20, adjust=False).mean()
+    d["EMA50"] = d["Close"].ewm(span=50, adjust=False).mean()
+    delta = d["Close"].diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    d["RSI14"] = 100 - (100 / (1 + gain / loss.replace(0, np.nan)))
+
+    last = d.iloc[-1]
+    prev_close = d["Close"].iloc[-2] if len(d) > 1 else last["Close"]
+    chg = ((last["Close"] - prev_close) / prev_close * 100) if prev_close else 0.0
+    high_52w = d["Close"].tail(240).max()
+    low_52w = d["Close"].tail(240).min()
+    vol_avg20 = d["Volume"].tail(20).mean()
+    vol_ratio = (last["Volume"] / vol_avg20) if vol_avg20 > 0 else 0.0
+
+    st.subheader(f"१. प्राइस र टेक्निकल एनालाइसिस — {symbol}")
+    t1, t2, t3, t4, t5 = st.columns(5)
+    t1.metric("LTP / Close", f"{last['Close']:.2f}", f"{chg:+.2f}%")
+    t2.metric("EMA 20 / 50", f"{last['EMA20']:.1f} / {last['EMA50']:.1f}")
+    t3.metric("RSI (14)", f"{last['RSI14']:.1f}" if pd.notna(last["RSI14"]) else "N/A")
+    t4.metric("52W Range", f"{low_52w:.0f} - {high_52w:.0f}")
+    t5.metric("Vol Ratio (20D)", f"{vol_ratio:.2f}x")
+
+    chart_df = d.tail(180).set_index("Date")[["Close", "EMA20", "EMA50"]]
+    st.line_chart(chart_df, use_container_width=True)
+
+    st.subheader(f"२. फन्डामेन्टल स्न्यापसट — {symbol}")
+    f1, f2, f3, f4, f5 = st.columns(5)
+    f1.metric("सेक्टर", str(fundamentals.get("Sector", "N/A")))
+    f2.metric("EPS", str(fundamentals.get("EPS", "N/A")))
+    f3.metric("P/E Ratio", str(fundamentals.get("PE", "N/A")))
+    f4.metric("Reserves / BV", str(fundamentals.get("Reserves_BV", "N/A")))
+    f5.metric("Lock-in", str(fundamentals.get("Lock-in", "N/A")))
+    st.caption(
+        f"स्रोत: **{fundamentals.get('Source', 'N/A')}** — {fundamentals.get('Note', '')}"
+    )
+
+    trend_label = "Bullish (EMA20 > EMA50)" if last["EMA20"] > last["EMA50"] else "Bearish/Sideways"
+    return {
+        "trend": trend_label,
+        "rsi": float(last["RSI14"]) if pd.notna(last["RSI14"]) else None,
+        "vol_ratio": float(vol_ratio),
+    }
+
+
 st.markdown(
-    '<div class="main-title">📈 वित्त साथी — NEPSE स्विङ ब्याकटेस्टिङ टूल</div>',
+    '<div class="main-title">📈 वित्त साथी — NEPSE एनालाइसिस र ब्याकटेस्ट</div>',
     unsafe_allow_html=True,
 )
 st.markdown(
-    '<div class="sub-title">चार्टबिना सफा KPI कार्ड, 20-Day Avg Volume फिल्टर र ट्रेड तालिका</div>',
+    '<div class="sub-title">पहिले प्राइस + फन्डामेन्टल हेर्नुहोस्, अनि तल रणनीति ब्याकटेस्ट गर्नुहोस्</div>',
     unsafe_allow_html=True,
 )
 
-c1, c2, c3 = st.columns([1.2, 1.8, 1])
-symbol = c1.text_input("कम्पनीको सिम्बोल", value="NLIC").strip().upper()
-strategy = c2.selectbox(
+top_c1, top_c2 = st.columns([1.4, 3.6])
+symbol = top_c1.text_input("कम्पनीको सिम्बोल", value="NLIC").strip().upper()
+capital = top_c2.number_input("सुरुको लगानी (रु.)", value=100000, step=10000)
+
+df_hist, err = load_symbol_df(symbol)
+fundamentals = load_fundamentals(symbol)
+
+overview_meta = None
+if err or df_hist is None or len(df_hist) < 20:
+    st.warning(err or f"{symbol} को प्राइस डेटा भेटिएन; फन्डामेन्टल मात्र देखाइँदै छ।")
+    st.subheader(f"२. फन्डामेन्टल स्न्यापसट — {symbol}")
+    f1, f2, f3, f4, f5 = st.columns(5)
+    f1.metric("सेक्टर", str(fundamentals.get("Sector", "N/A")))
+    f2.metric("EPS", str(fundamentals.get("EPS", "N/A")))
+    f3.metric("P/E Ratio", str(fundamentals.get("PE", "N/A")))
+    f4.metric("Reserves / BV", str(fundamentals.get("Reserves_BV", "N/A")))
+    f5.metric("Lock-in", str(fundamentals.get("Lock-in", "N/A")))
+else:
+    overview_meta = render_overview(df_hist, symbol, fundamentals)
+
+st.divider()
+st.subheader("३. रणनीति र ब्याकटेस्ट")
+
+c1, c2, c3, c4 = st.columns([1.8, 1, 1, 1])
+strategy = c1.selectbox(
     "रणनीति छान्नुहोस्",
     ["Supertrend", "EMA Crossover", "RSI Custom", "MACD Crossover", "Heikin Ashi Trend"],
 )
-capital = c3.number_input("सुरुको लगानी (रु.)", value=100000, step=10000)
 
 params = {}
-p1, p2, p3, p4 = st.columns(4)
 if strategy == "EMA Crossover":
-    params["ema_fast"] = p1.number_input("EMA Fast", 2, 100, 20)
-    params["ema_slow"] = p2.number_input("EMA Slow", 5, 250, 50)
+    params["ema_fast"] = c2.number_input("EMA Fast", 2, 100, 20)
+    params["ema_slow"] = c3.number_input("EMA Slow", 5, 250, 50)
+    c4.empty()
 elif strategy == "RSI Custom":
-    params["rsi_buy"] = p1.number_input("Buy RSI (तल)", 5, 60, 30)
-    params["rsi_sell"] = p2.number_input("Sell RSI (माथि)", 40, 95, 70)
+    params["rsi_buy"] = c2.number_input("Buy RSI (तल)", 5, 60, 30)
+    params["rsi_sell"] = c3.number_input("Sell RSI (माथि)", 40, 95, 70)
+    c4.empty()
 elif strategy == "Supertrend":
-    params["st_period"] = p1.number_input("ATR Period", 3, 50, 10)
-    params["st_mult"] = p2.number_input("Multiplier", 0.5, 6.0, 2.0, step=0.5)
+    params["st_period"] = c2.number_input("ATR Period", 3, 50, 10)
+    params["st_mult"] = c3.number_input("Multiplier", 0.5, 6.0, 2.0, step=0.5)
+    c4.empty()
+else:
+    c2.empty()
+    c3.empty()
+    c4.empty()
 
-params["sl"] = p3.number_input("Stop-Loss (%) [०=बन्द]", 0.0, 50.0, 0.0, step=1.0)
-params["tp"] = p4.number_input("Target (%) [०=बन्द]", 0.0, 200.0, 0.0, step=2.0)
-
-v1, v2 = st.columns([1.4, 2.6])
-params["use_vol_filter"] = v1.checkbox("20-Day Avg Volume फिल्टर चालू गर्ने", value=False)
+s1, s2, v1, v2 = st.columns([1, 1, 1.2, 1.8])
+params["sl"] = s1.number_input("Stop-Loss (%) [०=बन्द]", 0.0, 50.0, 0.0, step=1.0)
+params["tp"] = s2.number_input("Target (%) [०=बन्द]", 0.0, 200.0, 0.0, step=2.0)
+params["use_vol_filter"] = v1.checkbox("20-Day Avg Volume फिल्टर", value=False)
 params["vol_mult"] = v2.slider(
-    "कम्तिमा कति गुणा भोलुम चाहिने? (Avg Volume Multiplier)",
+    "Avg Volume Multiplier",
     min_value=1.0,
     max_value=3.0,
     value=1.5,
@@ -384,9 +561,8 @@ params["vol_mult"] = v2.slider(
 )
 
 if st.button("ब्याकटेस्ट चलाउनुहोस् ⚡", type="primary", use_container_width=True):
-    df_hist, err = load_symbol_df(symbol)
-    if err or df_hist is None or len(df_hist) < 60:
-        st.error(err or f"{symbol} को ब्याकटेस्ट गर्न पर्याप्त डेटा छैन।")
+    if df_hist is None or len(df_hist) < 60:
+        st.error(f"{symbol} को ब्याकटेस्ट गर्न कम्तिमा ६० दिनको डेटा चाहिन्छ।")
     else:
         res = run_custom_backtest(df_hist, strategy, params, float(capital))
         k1, k2, k3, k4, k5 = st.columns(5)
@@ -401,5 +577,18 @@ if st.button("ब्याकटेस्ट चलाउनुहोस् ⚡"
             st.dataframe(res["trades_df"], use_container_width=True)
         else:
             st.info("यो सेटिङअनुसार कुनै पनि पूरा ट्रेड सिग्नल भेटिएन।")
+
+        st.subheader("📝 संयुक्त रिपोर्ट निचोड")
+        trend_txt = overview_meta["trend"] if overview_meta else "N/A"
+        rsi_txt = (
+            f"{overview_meta['rsi']:.1f}"
+            if overview_meta and overview_meta["rsi"] is not None
+            else "N/A"
+        )
+        st.info(
+            f"**{symbol}** — ट्रेन्ड: **{trend_txt}** | RSI(14): **{rsi_txt}** | "
+            f"फन्डामेन्टल स्रोत: **{fundamentals.get('Source', 'N/A')}** | "
+            f"ब्याकटेस्ट ({strategy}): Win Rate **{res['win_rate']:.1f}%**, Return **{res['total_return']:.2f}%**।"
+        )
 
 st.caption("*नोट: यो टूल ऐतिहासिक डेटामा आधारित शैक्षिक तथा विश्लेषणात्मक परीक्षणका लागि मात्र हो।*")
