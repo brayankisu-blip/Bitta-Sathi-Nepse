@@ -5,7 +5,24 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import os
 import subprocess
+NEW_RAW_BASES = [
+    "https://raw.githubusercontent.com/binayabaral/nepal-market-data/main/data/{sym}.csv",
+    "https://raw.githubusercontent.com/binayabaral/nepal-market-data/main/{sym}.csv",
+    "https://raw.githubusercontent.com/binayabaral/nepal-market-data/master/data/{sym}.csv",
+]
 
+@st.cache_data(ttl=14400, show_spinner=False)
+def fetch_remote_symbol_csv(symbol: str):
+    sym = symbol.strip().upper()
+    for url_tpl in NEW_RAW_BASES:
+        url = url_tpl.format(sym=sym)
+        try:
+            r = requests.get(url, timeout=12)
+            if r.status_code == 200 and len(r.text) > 100:
+                return pd.read_csv(StringIO(r.text)), url
+        except Exception:
+            continue
+    return None, None
 st.set_page_config(
     page_title="वित्त साथी — NEPSE Backtester",
     page_icon="📈",
