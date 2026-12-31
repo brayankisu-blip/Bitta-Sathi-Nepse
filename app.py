@@ -314,50 +314,7 @@ if st.button("ब्याकटेस्ट चलाउनुहोस् ⚡"
         k4.metric("अधिकतम घाटा", f"{res['max_dd']:.2f}%")
         k5.metric("फिल्टर गरिएका Buy", f"{res['filtered_signals']}")
 
-        df_plot = res["df"]
-        fig = make_subplots(
-            rows=2, cols=1, shared_xaxes=True,
-            vertical_spacing=0.06, row_heights=[0.72, 0.28],
-            subplot_titles=(f"{symbol} — {strategy} (Buy/Sell सिग्नल)", "दैनिक Volume र 20-Day Avg")
-        )
-
-        fig.add_trace(
-            go.Scatter(x=df_plot["Date"], y=df_plot["Close"], mode="lines", name="Close Price", line=dict(color="#0F4C81", width=2)),
-            row=1, col=1
-        )
-
-        if strategy == "EMA Crossover":
-            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["EMA_Fast"], mode="lines", name=f"EMA {params['ema_fast']}", line=dict(color="#f59e0b", width=1.2)), row=1, col=1)
-            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["EMA_Slow"], mode="lines", name=f"EMA {params['ema_slow']}", line=dict(color="#ef4444", width=1.2)), row=1, col=1)
-        elif strategy == "Supertrend":
-            fig.add_trace(go.Scatter(x=df_plot["Date"], y=df_plot["Supertrend"], mode="lines", name="Supertrend", line=dict(color="#8b5cf6", width=1.5, dash="dot")), row=1, col=1)
-
-        if res["buy_points"]:
-            bx, by = zip(*res["buy_points"])
-            fig.add_trace(go.Scatter(x=bx, y=by, mode="markers", name="Buy (▲)", marker=dict(symbol="triangle-up", size=12, color="#16a34a")), row=1, col=1)
-        if res["sell_points"]:
-            sx, sy = zip(*res["sell_points"])
-            fig.add_trace(go.Scatter(x=sx, y=sy, mode="markers", name="Sell (▼)", marker=dict(symbol="triangle-down", size=12, color="#dc2626")), row=1, col=1)
-
-        vol_colors = np.where(df_plot["Close"] >= df_plot["Open"], "#16a34a", "#dc2626")
-        fig.add_trace(
-            go.Bar(x=df_plot["Date"], y=df_plot["Volume"], name="Volume", marker_color=vol_colors, opacity=0.65),
-            row=2, col=1
-        )
-        fig.add_trace(
-            go.Scatter(x=df_plot["Date"], y=df_plot["Vol_Avg20"], mode="lines", name="Vol Avg 20", line=dict(color="#0f172a", width=1.4, dash="dash")),
-            row=2, col=1
-        )
-
-        fig.update_layout(
-            hovermode="x unified",
-            template="plotly_white",
-            height=620,
-            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-        )
-        fig.update_yaxes(title_text="मूल्य (रु.)", row=1, col=1)
-        fig.update_yaxes(title_text="Volume", row=2, col=1)
-        st.plotly_chart(fig, use_container_width=True)
+st.info("सफा र छिटो ब्याकटेस्टका लागि माथिका KPI कार्ड र तलको ट्रेड तालिका हेर्नुहोस्।")
 
         st.subheader("📋 ट्रेड इतिहास (Trade History)")
         if not res["trades_df"].empty:
