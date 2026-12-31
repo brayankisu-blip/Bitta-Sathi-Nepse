@@ -318,8 +318,7 @@ st.info("सफा र छिटो ब्याकटेस्टका ला�
 
         st.subheader("📋 ट्रेड इतिहास (Trade History)")
         if not res["trades_df"].empty:
-            st.dataframe(res["trades_df"], use_container_width=True) 
+            st.dataframe(res["trades_df"], use_container_width=True)
         else:
             st.info("यो सेटिङअनुसार कुनै पनि पूरा ट्रेड सिग्नल भेटिएन।")
-
 st.caption("*नोट: यो टूल ऐतिहासिक डेटामा आधारित शैक्षिक तथा विश्लेषणात्मक परीक्षणका लागि मात्र हो।*")
