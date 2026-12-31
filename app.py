@@ -273,6 +273,6 @@ def run_custom_backtest(df: pd.DataFrame, strategy: str, params: dict, initial_c
         elif strategy == "Supertrend":
             buy_sig = (not prev["ST_Uptrend"]) and row["ST_Uptrend"]
             sell_sig = prev["ST_Uptrend"] and (not row["ST_Uptrend"])
-     elif strategy == "Heikin Ashi Trend":
-            buy_sig = (not prev["HA_Green"]) and row["HA_Green"]
-            sell_sig = prev["HA_Green"] and (not row["HA_Green"])
+            elif strategy == "Heikin Ashi Trend":
+                        buy_sig = (not prev["HA_Green"]) and row["HA_Green"]
+                        sell_sig = prev["HA_Green"] and (not row["HA_Green"])
