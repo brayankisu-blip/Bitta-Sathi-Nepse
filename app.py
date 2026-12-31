@@ -88,4 +88,4 @@ def normalize_market_df(df: pd.DataFrame):
 
         clean = pd.DataFrame()
         date_col = col_map.get("date", df.columns[0])
-        parsed_dates = pd.to_datetime(df[date_col],
+        parsed_dates = pd.to_datetime(df[date_col], errors="coerce")
